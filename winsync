@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""winsync: two-way sync of a Git repo between WSL and Windows folders.
+
+  winsync [REPO] [--dry-run | --once] [--prefer wsl|windows]
+
+REPO is a folder name under ~/repos (default: the repo you are in).
+Python standard library and git only; no network access. Syncs tracked and
+untracked files, never .git or gitignored files. Run Git commands (commit,
+switch, pull) on the WSL side only.
+
+Roots can be changed with WINSYNC_WSL and WINSYNC_WIN.
+"""
+import argparse, fcntl, json, os, shutil, stat, subprocess, sys, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+WSL_ROOT = Path(os.environ.get("WINSYNC_WSL", "~/repos")).expanduser()
+WIN_ROOT = Path(os.environ.get("WINSYNC_WIN", "/mnt/e/repos"))
+STATE_ROOT = Path(os.environ.get("WINSYNC_STATE", "~/.local/state/winsync")).expanduser()
+LFS = b"version https://git-lfs.github.com/spec/"
+KEEP_CRLF = (".bat", ".cmd", ".ps1")
+MAX_DELETES = 50
+BACKUP_DAYS = 14
+OTHER = {"wsl": "windows", "windows": "wsl"}
+
+
+def log(msg):
+    print(time.strftime("%H:%M:%S"), msg, flush=True)
+
+
+def is_text(data):
+    return b"\0" not in data[:8192]
+
+
+def same(a, b):
+    """Equal, ignoring CRLF/LF differences in text."""
+    if a == b:
+        return True
+    return is_text(a) and is_text(b) and a.replace(b"\r\n", b"\n") == b.replace(b"\r\n", b"\n")
+
+
+class Sync:
+    def __init__(self, name, prefer, dry):
+        self.roots = {"wsl": WSL_ROOT / name, "windows": WIN_ROOT / name}
+        self.dir = STATE_ROOT / name
+        self.file = self.dir / "state.json"
+        self.prefer, self.dry = prefer, dry
+        self.first = not self.file.exists()
+        self.state = {} if self.first else json.loads(self.file.read_text())
+        self.warned = set()
+        self.pool = ThreadPoolExecutor(8)
+
+    def listing(self, side):
+        # A git failure raises, so it can never look like "everything was deleted".
+        out = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(self.roots[side]), "ls-files",
+             "-z", "--cached", "--others", "--exclude-standard"],
+            check=True, stdout=subprocess.PIPE).stdout
+        return {os.fsdecode(p) for p in out.split(b"\0") if p and not p.endswith(b"/")}
+
+    def sig(self, side, path):
+        """[mtime, size] of a regular file, None if missing, False if not syncable."""
+        root = self.roots[side]
+        try:
+            s = os.lstat(root / path)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        return [s.st_mtime_ns, s.st_size] if stat.S_ISREG(s.st_mode) else False
+
+    def read(self, side, path):
+        return (self.roots[side] / path).read_bytes()
+
+    def warn(self, path, msg):
+        if (path, msg) not in self.warned:
+            self.warned.add((path, msg))
+            log(f"!  {path}: {msg}")
+
+    def backup(self, side, path):
+        dest = self.dir / "backups" / time.strftime("%Y-%m-%d") / side / f"{path}.{time.time_ns()}"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(self.roots[side] / path, dest)
+
+    def write(self, src, path, data, old, before):
+        """Atomically replace the file on the other side, unless it just changed."""
+        dst = OTHER[src]
+        target = self.roots[dst] / path
+        if (dst == "wsl" and is_text(data) and not path.lower().endswith(KEEP_CRLF)
+                and (old is None or b"\r\n" not in old)):
+            data = data.replace(b"\r\n", b"\n")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if before:
+            self.backup(dst, path)
+        fd, tmp = tempfile.mkstemp(prefix=".winsync-", dir=target.parent)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            mode = stat.S_IMODE(os.stat(target).st_mode) if before else 0o644
+            try:
+                os.chmod(tmp, mode)
+            except PermissionError:
+                pass  # Windows drives may not support modes
+            if self.sig(dst, path) != before:
+                raise OSError("changed during sync, will retry")
+            os.replace(tmp, target)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+
+    def plan(self):
+        with ThreadPoolExecutor(2) as ex:
+            lists = list(ex.map(self.listing, OTHER))
+        paths = sorted(lists[0] | lists[1] | set(self.state))
+        listed = lists[0] | lists[1]
+        # Existence is checked on disk for every path, not inferred from listings.
+        a, b = (list(self.pool.map(lambda p, s=s: self.sig(s, p), paths, chunksize=64))
+                for s in OTHER)
+        folded = {}
+        for p in paths:
+            folded.setdefault(p.lower(), []).append(p)
+        todo = []
+        for p, w, x in zip(paths, a, b):
+            old = self.state.get(p)
+            if w is None and x is None or p not in listed and w and x:
+                self.state.pop(p, None)
+            elif w is False or x is False:
+                self.warn(p, "not a regular file, skipped")
+            elif len(folded[p.lower()]) > 1:
+                self.warn(p, "names differ only by case, skipped")
+            elif old != [w, x]:
+                todo.append((p, w, x, old))
+        return todo
+
+    def decide(self, item):
+        """Return (action, side, path, sigs, data, other_data)."""
+        p, w, x, old = item
+        sigs = {"wsl": w, "windows": x}
+        if w is None or x is None:
+            have = "windows" if w is None else "wsl"
+            if old and old[have == "windows"] == sigs[have]:
+                return "delete", have, p, sigs, None, None
+            data = self.read(have, p)
+            if data.startswith(LFS):
+                return "lfs", have, p, sigs, None, None
+            return "copy", have, p, sigs, data, None
+        d = {"wsl": self.read("wsl", p), "windows": self.read("windows", p)}
+        if same(d["wsl"], d["windows"]):
+            return "same", None, p, sigs, None, None
+        if any(v.startswith(LFS) for v in d.values()):
+            return "lfs", None, p, sigs, None, None
+        if old is None:
+            if self.prefer:
+                src, act = self.prefer, "copy"
+            elif self.first:
+                return "differs", None, p, sigs, None, None
+            else:
+                src, act = ("wsl" if w[0] >= x[0] else "windows"), "conflict"
+        elif old[0] == w:
+            src, act = "windows", "copy"
+        elif old[1] == x:
+            src, act = "wsl", "copy"
+        else:
+            src, act = ("wsl" if w[0] >= x[0] else "windows"), "conflict"
+        return act, src, p, sigs, d[src], d[OTHER[src]]
+
+    def safe_decide(self, item):
+        try:
+            return self.decide(item)
+        except OSError as e:
+            return "error", None, item[0], None, str(e), None
+
+    def cycle(self):
+        for side, root in self.roots.items():
+            if not (root / ".git").exists():
+                raise SystemExit(f"{root} is not a Git repo (or the drive is not mounted). "
+                                 "Clone it there first.")
+        before = json.dumps(self.state)
+        todo = self.plan()
+        work = list(self.pool.map(self.safe_decide, todo))
+        by = {}
+        for r in work:
+            by.setdefault(r[0], []).append(r)
+        if "differs" in by:
+            for r in by["differs"][:20]:
+                log(f"?  {r[2]}")
+            n = len(by["differs"])
+            msg = (f"{n} file(s) differ and there is no sync history. Choose the correct "
+                   "side with --prefer wsl or --prefer windows (the other is backed up).")
+            if not self.dry:
+                raise SystemExit(msg)
+            log(msg)
+        if len(by.get("delete", [])) > MAX_DELETES:
+            raise SystemExit(f"Stopped: {len(by['delete'])} deletions in one go looks wrong. "
+                             "Nothing was changed.")
+        if "lfs" in by:
+            fresh = [r for r in by["lfs"] if (r[2], "lfs") not in self.warned]
+            self.warned.update((r[2], "lfs") for r in fresh)
+            if fresh:
+                log(f"!  {len(fresh)} Git LFS file(s) skipped: one side only has the LFS stub")
+        for act, src, p, sigs, data, other in work:
+            if act == "error":
+                self.warn(p, data)
+                continue
+            if act in ("same", "lfs"):
+                if act == "same":
+                    self.state[p] = [sigs["wsl"], sigs["windows"]]
+                continue
+            if act == "differs":
+                continue
+            dst = "windows" if act == "delete" and src == "windows" else OTHER[src]
+            if act == "delete":
+                dst = src
+            label = {"copy": "->", "conflict": "!! conflict, newest wins ->",
+                     "delete": "x  delete on"}[act]
+            if not self.dry:
+                try:
+                    if self.sig(src, p) != sigs[src]:
+                        continue  # still being written; next pass picks it up
+                    if act == "delete":
+                        self.backup(src, p)
+                        os.unlink(self.roots[src] / p)
+                        self.state.pop(p, None)
+                    else:
+                        self.write(src, p, data, other, sigs[dst])
+                        new = dict(sigs)
+                        new[dst] = self.sig(dst, p)
+                        self.state[p] = [new["wsl"], new["windows"]]
+                except OSError as e:
+                    self.warn(p, e.strerror or str(e))
+                    continue
+            log(f"{label} {dst}: {p}")
+        if not self.dry and (self.first or json.dumps(self.state) != before):
+            tmp = self.file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.state))
+            os.replace(tmp, self.file)
+            self.first = False
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("repo", nargs="?")
+    ap.add_argument("--dry-run", action="store_true", help="show what would change, write nothing")
+    ap.add_argument("--once", action="store_true", help="sync once and exit")
+    ap.add_argument("--prefer", choices=list(OTHER), help="first sync: side to trust where files differ")
+    args = ap.parse_args()
+    name = args.repo
+    if not name:
+        for root in (WSL_ROOT, WIN_ROOT):
+            try:
+                name = Path.cwd().relative_to(root).parts[0]
+                break
+            except (ValueError, IndexError):
+                pass
+    if not name or name in (".", "..") or "/" in name:
+        ap.error(f"give a repo folder name, or run inside {WSL_ROOT}/<repo>")
+    s = Sync(name, args.prefer, args.dry_run)
+    if args.dry_run:
+        s.cycle()
+        return
+    s.dir.mkdir(parents=True, exist_ok=True)
+    lock = open(s.dir / "lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit(f"winsync is already running for {name}")
+    backups = s.dir / "backups"
+    for d in backups.iterdir() if backups.exists() else ():
+        if d.stat().st_mtime < time.time() - BACKUP_DAYS * 86400:
+            shutil.rmtree(d)
+    s.cycle()
+    if args.once:
+        return
+    log(f"watching {name}; Ctrl+C to stop")
+    while True:
+        time.sleep(1)
+        try:
+            s.cycle()
+        except subprocess.CalledProcessError as e:
+            s.warn("git", f"listing failed ({e.returncode}), will retry")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print()
